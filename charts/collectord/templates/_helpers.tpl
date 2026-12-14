@@ -135,6 +135,29 @@ app.kubernetes.io/component: addon
 {{- end }}
 
 {{/*
+collectord.nodeSelector - a workload's nodeSelector without the labels set to null: Helm keeps a
+null for a label the chart defaults do not hold (one values file nulling a label another set), and
+a null is no label value. A value that is not a string fails the render: YAML read an unquoted
+5.10 as the number 5.1 and yes as true, so no conversion gives back what was written.
+Takes a dict: root, selector and workload.
+*/}}
+{{- define "collectord.nodeSelector" -}}
+{{- $selector := dict -}}
+{{- $path := printf "%s%s.nodeSelector" (include "collectord.valuesPath" .root) .workload -}}
+{{- range $label, $value := .selector -}}
+{{- if kindIs "string" $value -}}
+{{- $_ := set $selector $label $value -}}
+{{- else if not (kindIs "invalid" $value) -}}
+{{- fail (printf "%s %s: %v is not a string; quote it" $path $label $value) -}}
+{{- end -}}
+{{- end -}}
+{{- with $selector -}}
+nodeSelector:
+  {{- toYaml . | nindent 2 }}
+{{- end -}}
+{{- end }}
+
+{{/*
 collectord.affinity - a workload's affinity with a NotIn for each excludeNodes label in every
 required node affinity term, one term when it has none: the terms are alternatives, so each
 must leave those nodes out. An empty term matches no node and stays as it is.
@@ -413,7 +436,201 @@ Takes a dict: root, keys and extra (the additional-files maps it mounts).
 {{- range .extra }}{{ range $k, $_ := . }}{{ $keys = append $keys $k }}{{ end }}{{ end -}}
 {{- $picked := dict -}}
 {{- range $keys }}{{ if hasKey $data . }}{{ $_ := set $picked . (index $data .) }}{{ end }}{{ end -}}
+{{- /* and the credentials files the Secret holds for those conf files */ -}}
+{{- with include "collectord.credentials" .root -}}
+{{- $credentials := fromJson . -}}
+{{- range $keys -}}
+{{- $file := include "collectord.credentialsFileName" . -}}
+{{- if hasKey $credentials $file }}{{ $_ := set $picked (printf "credentials/%s" $file) (get $credentials $file) }}{{ end -}}
+{{- end -}}
+{{- end -}}
 {{- toYaml $picked | sha256sum -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+collectord.credentialsName - the Secret holding the credentials the values set.
+*/}}
+{{- define "collectord.credentialsName" -}}
+{{- printf "%s-credentials" (include "collectord.workloadName" .) -}}
+{{- end -}}
+
+{{/*
+collectord.credentialsVolume - the pods' volume of that Secret (a volume name is at most 63 characters).
+*/}}
+{{- define "collectord.credentialsVolume" -}}
+{{- printf "%s-credentials" .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{/*
+collectord.credentialsFileName - the Secret's file for a conf file: 001-general.conf.credentials.conf
+for 001-general.conf, which Collectord, reading by base name, reads right after it (only a name
+that starts with 001-general.conf sorts between them), so every setting is read where it was
+written.
+*/}}
+{{- define "collectord.credentialsFileName" -}}
+{{- printf "%s.credentials.conf" . -}}
+{{- end -}}
+
+{{/*
+collectord.confFiles - the conf files the chart renders for the workloads it creates, as JSON
+{file: template}.
+*/}}
+{{- define "collectord.confFiles" -}}
+{{- $files := dict "001-general.conf" "collectord.conf.general" -}}
+{{- if .Values.daemonset.create }}{{ $_ := set $files "002-daemonset.conf" "collectord.conf.daemonset" }}{{ end -}}
+{{- if .Values.deployment.create }}{{ $_ := set $files "004-addon.conf" "collectord.conf.addon" }}{{ end -}}
+{{- toJson $files -}}
+{{- end -}}
+
+{{/*
+collectord.splitConf - a conf file (the template, rendered with root) as JSON {conf, credentials}.
+A setting holds a credential when its value is set (not empty, not exactly <no value>, which Go
+templates print for a key the values leave out and Helm blanks only in the final render) and its
+key is one below, its path includes a query, or its URL has a user or a query string. Every
+header but Accept and Content-Type counts (an API key's header name varies). When one setting of a
+key in a section holds a credential, every setting of that key in that section goes to
+credentials, in order and with the comment lines right above each, under its section's header, so
+the last of them still wins; the rest stays in conf, the empty settings the manifests document
+among it. Lines are read as Collectord reads its configuration files: a comment starts with #, ;
+or //; a section header with [, closed where what follows its first or last ] is empty or a
+comment; a setting's key is what precedes its first =. A file with no candidate line is returned
+whole without reading it line by line. Takes a dict: root and template.
+*/}}
+{{- define "collectord.splitConf" -}}
+{{- $keys := `license|licenseServerProxyBasicAuth|basicAuth|proxyBasicAuth|token|authorizationBasicPassword|indexerDiscovery\.(token|password)|(authorization|headers)\..+` -}}
+{{- $url := `[A-Za-z][A-Za-z0-9+.-]*://([^/?#@\s]*@|[^/?#\s]*(/[^?#\n]*)?\?)` -}}
+{{- $credentialKey := printf `(?i)^(%s)$` $keys -}}
+{{- $plainKey := `(?i)^headers\.(accept|content-type)$` -}}
+{{- $secretURL := printf `^%s` $url -}}
+{{- $text := include .template .root -}}
+{{- $ws := `[\t\v\f\r \x{85}\p{Z}]` -}}
+{{- if not (regexMatch (printf `(?im)^%s*((%s)%s*=%s*[^\n\t\v\f\r \x{85}\p{Z}]|[^=\n]*=%s*%s|path%s*=[^\n]*\?)` $ws (replace ".+" "[^=\n]+" $keys) $ws $ws $ws $url $ws) $text) -}}
+{{- dict "conf" $text "credentials" "" | toJson -}}
+{{- else -}}
+{{- $lines := list -}}
+{{- $moving := dict -}}
+{{- $section := "" -}}
+{{- range $raw := splitList "\n" $text -}}
+{{- $t := trim $raw -}}
+{{- $line := dict "text" $raw "kind" "setting" -}}
+{{- if eq $t "" -}}
+{{- $_ := set $line "kind" "blank" -}}
+{{- else if or (hasPrefix "#" $t) (hasPrefix ";" $t) (hasPrefix "//" $t) -}}
+{{- $_ := set $line "kind" "comment" -}}
+{{- else -}}
+{{- if hasPrefix "[" $t -}}
+{{- range $closed := list (regexFind `^\[[^\]]*\]` $t) (regexFind `^\[.*\]` $t) -}}
+{{- if and $closed (ne $line.kind "section") -}}
+{{- $rest := trim (trimPrefix $closed $t) -}}
+{{- if or (eq $rest "") (hasPrefix "#" $rest) (hasPrefix ";" $rest) (hasPrefix "//" $rest) -}}
+{{- $_ := set $line "kind" "section" -}}
+{{- $section = lower (trim (trimSuffix "]" (trimPrefix "[" $closed))) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if eq $line.kind "setting" -}}
+{{- $kv := splitn "=" 2 $t -}}
+{{- $key := lower (trim $kv._0) -}}
+{{- $value := trim (toString (default "" $kv._1)) -}}
+{{- $_ := set $line "key" (printf "%s\n%s" $section $key) -}}
+{{- if and (ne $value "") (ne $value "<no value>") -}}
+{{- if or (and (regexMatch $credentialKey $key) (not (regexMatch $plainKey $key))) (and (eq $key "path") (contains "?" $value)) (regexMatch $secretURL $value) -}}
+{{- $_ := set $moving $line.key true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $lines = append $lines $line -}}
+{{- end -}}
+{{- $conf := list -}}
+{{- $credentials := list -}}
+{{- $comments := list -}}
+{{- $header := "" -}}
+{{- $occurrence := 0 -}}
+{{- $written := -1 -}}
+{{- range $line := $lines -}}
+{{- if eq $line.kind "comment" -}}
+{{- $comments = append $comments $line.text -}}
+{{- else if and (eq $line.kind "setting") (hasKey $moving $line.key) -}}
+{{- if ne $written $occurrence -}}
+{{- $credentials = append $credentials "" -}}
+{{- if $header }}{{ $credentials = append $credentials $header }}{{ end -}}
+{{- $written = $occurrence -}}
+{{- end -}}
+{{- $credentials = concat $credentials $comments (list $line.text) -}}
+{{- $comments = list -}}
+{{- else -}}
+{{- $conf = concat $conf $comments (list $line.text) -}}
+{{- $comments = list -}}
+{{- if eq $line.kind "section" -}}
+{{- $header = $line.text -}}
+{{- $occurrence = add1 $occurrence -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $conf = concat $conf $comments -}}
+{{- dict "conf" (join "\n" $conf) "credentials" (join "\n" $credentials) | toJson -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+collectord.credentialsFile - the credentials of one conf file as the Secret holds it, empty when it
+has none or with configMap.create false (the chart renders no configuration then). Takes a dict:
+root and template.
+*/}}
+{{- define "collectord.credentialsFile" -}}
+{{- if .root.Values.configMap.create -}}
+{{- with include "collectord.tidyConf" (include "collectord.splitConf" . | fromJson).credentials -}}
+{{- /* blanked as Helm blanks the final render, which never sees the Secret's base64 */ -}}
+{{- regexReplaceAll "(?m)^    " (replace "<no value>" "" .) "" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+collectord.credentials - the Secret's files as JSON {file: text}, empty when no conf file the chart
+renders has a credential.
+*/}}
+{{- define "collectord.credentials" -}}
+{{- $out := dict -}}
+{{- range $file, $template := include "collectord.confFiles" . | fromJson -}}
+{{- with include "collectord.credentialsFile" (dict "root" $ "template" $template) -}}
+{{- $_ := set $out (include "collectord.credentialsFileName" $file) . -}}
+{{- end -}}
+{{- end -}}
+{{- if $out }}{{ toJson $out }}{{ end -}}
+{{- end -}}
+
+{{/*
+collectord.credentialsMounts - the volumeMounts entry (mount) or the volumes entry (volume) of the
+credentials Secret for a workload, with the Secret's files of the conf files it reads (files);
+empty when it has none. Takes a dict: root, files and what.
+*/}}
+{{- define "collectord.credentialsMounts" -}}
+{{- $root := .root -}}
+{{- $credentials := include "collectord.credentials" $root | default "{}" | fromJson -}}
+{{- $items := list -}}
+{{- range .files -}}
+{{- $file := include "collectord.credentialsFileName" . -}}
+{{- if hasKey $credentials $file }}{{ $items = append $items $file }}{{ end -}}
+{{- end -}}
+{{- if $items -}}
+{{- if eq .what "mount" -}}
+- name: {{ include "collectord.credentialsVolume" $root }}
+  mountPath: /config/{{ include "collectord.credentialsName" $root }}/
+  readOnly: true
+{{- else -}}
+- name: {{ include "collectord.credentialsVolume" $root }}
+  secret:
+    secretName: {{ include "collectord.credentialsName" $root }}
+    items:
+    {{- range $items }}
+    - key: {{ . }}
+      path: {{ . }}
+    {{- end }}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 
@@ -519,3 +736,47 @@ The container image: repository:tag, and @digest when image.digest pins it.
 {{- printf "%s:%s" $image.repository (toString $image.tag) -}}
 {{- with $image.digest }}@{{ . }}{{ end -}}
 {{- end -}}
+
+{{/*
+collectord.userOutputKindsMissing - the user output kinds the ClusterRole's rules leave out, one
+"- <kind>" line each, when they read SplunkOutput as the chart's own rule does: a collectord.io rule
+naming splunkoutputs with get, list and watch (or "*") and no resourceNames. Values kept from a
+chart before S2SOutput and OTLPOutput (helm upgrade --reuse-values) hold that rule without the new
+kinds, and an annotation naming one was refused. A rule narrowed to some objects or verbs, no such
+rule, or a kind any collectord.io or "*" group rule already names, narrowed or not ("*" among
+them), adds nothing. Takes baseRules and rules, concatenated.
+*/}}
+{{- define "collectord.userOutputKindsMissing" -}}
+{{- $reads := false -}}
+{{- $granted := list -}}
+{{- range . -}}
+{{- $groups := .apiGroups | default list -}}
+{{- if or (has "collectord.io" $groups) (has "*" $groups) -}}
+{{- $resources := .resources | default list -}}
+{{- $granted = concat $granted $resources -}}
+{{- $verbs := .verbs | default list -}}
+{{- $allVerbs := or (has "*" $verbs) (and (has "get" $verbs) (has "list" $verbs) (has "watch" $verbs)) -}}
+{{- if and (has "collectord.io" $groups) (has "splunkoutputs" $resources) $allVerbs (not .resourceNames) -}}
+{{- $reads = true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if and $reads (not (has "*" $granted)) -}}
+{{- range $kind := list "s2soutputs" "otlpoutputs" -}}
+{{- if not (has $kind $granted) }}
+- {{ $kind }}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+collectord.valuesPath - what a render error puts before this chart's values keys: "collectord."
+in a product chart, which holds this chart as its collectord dependency and takes its values
+under that key, nothing when this chart is installed alone. Takes the root context.
+*/}}
+{{- define "collectord.valuesPath" -}}
+{{- if contains "/charts/" .Template.BasePath -}}
+{{- printf "%s." .Chart.Name -}}
+{{- end -}}
+{{- end }}

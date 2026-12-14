@@ -1,0 +1,57 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: otlpoutputs.collectord.io
+spec:
+  group: collectord.io
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                url:
+                  type: string
+                  format: uri
+                protocol:
+                  type: string
+                  enum: ["http", "grpc"]
+                token:
+                  type: string
+                  description: "Plain token, sent as Authorization: Bearer; with no token and no headers no credential is sent"
+                tokenFromSecret:
+                  type: object
+                  description: "Reference to a Kubernetes Secret holding the token. Use a dedicated Secret annotated collectord.io/allow-user-output=otlp::user/<namespace>/<name>. Anyone who can edit this output can use all keys."
+                  properties:
+                    secret:
+                      type: string
+                    key:
+                      type: string
+                headersFromSecret:
+                  type: object
+                  description: "A Kubernetes Secret whose every key is a header sent with its value. Use a dedicated Secret annotated collectord.io/allow-user-output=otlp::user/<namespace>/<name>. Anyone who can edit this output can use all keys."
+                  properties:
+                    secret:
+                      type: string
+                insecure:
+                  type: boolean
+                defaultIndex:
+                  type: string
+                  description: "Index of an event whose input names none"
+                defaultMetricsIndex:
+                  type: string
+                  description: "Index of the metrics-index records sent through this output"
+                continuesFrom:
+                  type: string
+                  description: "The user output of this namespace it took over from (splunk::user/<namespace>/<name>), whose log positions it continues"
+  scope: Namespaced
+  names:
+    listKind: OTLPOutputList
+    plural: otlpoutputs
+    singular: otlpoutput
+    kind: OTLPOutput

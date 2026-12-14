@@ -33,17 +33,24 @@ subresource is only needed to reach the kubelet through the API server's node pr
 on it is enough to exec into any pod on the node - the same token, exec everywhere, with nothing
 to race.
 
+The ClusterRole also reads `S2SOutput` and `OTLPOutput` objects wherever `collectord.clusterRole.baseRules`
+reads `SplunkOutput` ones (`get`, `list` and `watch` on `splunkoutputs`) and no rule names those kinds,
+so an upgrade that keeps an earlier chart's values (`helm upgrade --reuse-values`) still reads them.
+To keep a kind out, name it in a rule of its own that `resourceNames` narrows.
+
 On `secrets` it grants `get` and nothing else - never `list` or `watch`, which cluster-wide
 return the contents of every Secret in the cluster. The one feature that reads a Secret is a
-`SplunkOutput` custom resource whose `spec.tokenFromSecret` names a Secret and a key instead of
-carrying the HEC token inline: when an `output` setting points at that resource
-(`splunk::user/<namespace>/<name>`, set through a `collectord.io/output` annotation or the
-configuration), Collectord reads that one Secret by name, in that namespace. An annotation on a pod
-or a namespace, or one a `Configuration` resource gives a pod, may name only a `SplunkOutput` of the
-object's own namespace: naming another namespace's would send its data with that namespace's token
-into that namespace's indexes, so Collectord rejects the annotation and keeps the output it would
-have replaced. Set `configuration.general.kubernetes.crossNamespaceUserOutputs: true` where one
-`SplunkOutput` serves several namespaces on purpose. If you add an
+namespace's own output, a `SplunkOutput`, `S2SOutput` or `OTLPOutput` custom resource whose
+`spec.tokenFromSecret` (or an `OTLPOutput`'s `spec.headersFromSecret`) names a Secret instead of
+carrying the credential inline: when an `output` setting points at that resource
+(`splunk::user/<namespace>/<name>`, `s2s::user/...`, `otlp::user/...`, set through a
+`collectord.io/output` annotation or the configuration), Collectord reads the Secrets that resource names, by name, in
+that namespace. An annotation on a pod or a namespace, or one a `Configuration` resource gives a
+pod, may name only such a resource of the object's own namespace: naming another namespace's would
+send its data with that namespace's token into that namespace's indexes, so Collectord rejects the
+annotation and keeps the output it would have replaced. Set
+`configuration.general.kubernetes.crossNamespaceUserOutputs: true` where one serves several
+namespaces on purpose. If you add an
 `[input.kubernetes_watch::...]` section with `kind = Secret`, that watch needs `list` and `watch`
 on Secrets; add them under `collectord.clusterRole.rules` yourself, and prefer a namespace-scoped
 watch and Role where you can.
@@ -153,7 +160,8 @@ after the release, or `scc.name` when you set one:
 oc delete scc collectorforopenshift
 ```
 
-The custom resource definitions (`configurations.collectord.io` and `splunkoutputs.collectord.io`)
+The custom resource definitions (`configurations.collectord.io`, `splunkoutputs.collectord.io`,
+`s2soutputs.collectord.io` and `otlpoutputs.collectord.io`)
 stay too, as Helm never deletes a chart's CRDs. Delete them only when no other Collectord release
 is left in the cluster: deleting a definition deletes every object of that kind.
 
@@ -164,6 +172,8 @@ This helm chart allows you to customize and override those configurations.
 Using `my_values.yaml` as a template, you can customize the configuration to suit your needs. Please refer to the [./values.yaml](./values.yaml) for default configuration and possible values.
 
 ### Using secrets
+
+The chart keeps the credentials your values set (the license, the outputs' tokens and passwords, basic authentication, every output header but `Accept` and `Content-Type`, and any URL with a user or a query string in it) in a Secret of its own, `<release>-credentials` (`<legacyWorkloadName>-credentials` when that is set), which both workloads mount under `/config/`, so the ConfigMap, which a namespace's `view` role can read, does not carry them. They are still in the release's values (`helm get values`); to keep them out of those too, store them in a Secret you create. The pods' `checksum/config` annotation, which `view` reads too, is a digest of them, so a short password among them can be guessed against it offline: prefer tokens and long passwords, or keep such a password in a Secret you create. Files you add through `collectord.configMap.allAdditionalFiles`, `daemonsetAdditionalFiles` or `deploymentAdditionalFiles` go into the ConfigMap as you write them, credentials included: keep a credential in a Secret you create instead. While your values set a credential, a Secret in `collectord.secrets`, or a volume in `collectord.volumeMounts` or `collectord.projectedVolumes`, named `<release>-credentials` fails the render, and so does a Secret named `<legacyWorkloadName>-credentials` when that is set: name yours differently.
 
 If you want to store some configurations in a secret, first you need to create a secret with the `ini` format, that Collectord can read from. For example, if we want to store license, and token in secret file,
 first we will create a secret file with the `ini` format and `.conf` extension with name `101-general.conf`.
@@ -215,6 +225,9 @@ helm install collectorforopenshift \
 
 > NOTE: Collectord reads all files with `.conf` extension from the `/config` directory and subdirectories. It will sort them by name in ascending order before reading them.
 > In a case of file names `001-general.conf` and `101-general.conf`, all values in `101-general.conf` will override values in `001-general.conf`.
+>
+> Helm does not restart the pods for a change to a Secret you create: after changing a token or password in it, run
+> `oc rollout restart daemonset/<release> deployment/<release>-addon -n <namespace>`.
 
 ### Secondary Splunk Output
 
@@ -247,12 +260,12 @@ After that you can reference this output in annotations like `collectord.io/outp
 input, `splunktcp-ssl` for `tls://`) with the protocol Splunk forwarders use, instead of to HTTP
 Event Collector. The indexers must run Splunk 9.1 or later. Make it the default output, or name it
 (`s2s`, `s2s::<name>`) in an input's `output` or `metricsOutput`; the HEC output (`outputs.splunk`)
-can stay beside it. Indexer acknowledgements are always on: an event is acknowledged to its source
-only once an indexer confirmed it, and whatever a connection carried when it ended is sent again
-(and may be indexed twice: Splunk does not deduplicate). Each thread holds one connection and moves
+can stay beside it. Indexer acknowledgements are on by default: an event is acknowledged to its
+source only once an indexer confirmed it, and whatever a connection carried when it ended is sent
+again (and may be indexed twice: Splunk does not deduplicate); `ackEnabled: false` turns them off. Each thread holds one connection and moves
 to the next url every `loadBalanceFrequency`.
 
-The S2S output is in beta in 26.10.2.
+The S2S output is in beta.
 
 ```yaml
 collectord:
@@ -283,10 +296,11 @@ collectord:
 | `threads`, `threadsAlgorithm` | `2`, `weighted` | connections per Collectord instance, and how pipelines share them |
 | `excludeFields` | `[]` | fields left out of every event, as on `outputs.splunk`: a list of names (`[openshift_pod_ip]`), or the conf's map (`{openshift_pod_ip: true}`); on a named output a `false` entry keeps a field the main output leaves out |
 | `queueSize` | `1024` | as on `outputs.splunk` |
-| `ackTimeout` | `5m` | how long a batch waits for its acknowledgement before the connection is given up and the batch sent again; 5s at least |
+| `ackEnabled` | `true` | `false` sends without indexer acknowledgements, as a forwarder's default `useACK = false`: a batch counts as delivered once written, and Collectord cannot tell which events an indexer took and never indexed when it restarts or a connection drops, so they can be lost and are not sent again; `outputs.splunk.ackEnabled` is HEC's, `false` by default |
+| `ackTimeout` | `5m` | how long a batch waits for its acknowledgement before the connection is given up, its indexer backed off as on a failed connect (`backoffOnFailure`), and the batch sent again, to another indexer when there is one; 5s at least; not applied with `ackEnabled: false` |
 | `connectTimeout` | `20s` | a connect: TCP, TLS and the S2S handshake; 1s at least |
 | `writeTimeout` | `5m` | each write: an indexer whose queues are blocked stops reading, and a write given up sooner sends its batches again to another while it still indexes them; `frequency` at least |
-| `backoffOnFailure` | `30s` | how long an indexer whose connect failed is tried after the others, and how long one that ended a new connection before acknowledging anything (a refused `token`) is not connected to at all; doubled with each failure in a row up to ten times; 1s at least |
+| `backoffOnFailure` | `30s` | how long an indexer whose connect failed, or that left a batch unacknowledged for `ackTimeout`, is tried after the others, and how long one that ended a new connection before acknowledging anything (a refused `token`) is not connected to at all; doubled with each failure in a row up to ten times; 1s at least |
 | `loadBalanceFrequency` | `30s` | how long a connection takes batches before the thread moves to the next url; 1s at least |
 | `idleTimeout` | `frequency` × 10 | closes a connection nothing went through for this long; `frequency` at least |
 | `channelIdleTimeout` | `idleTimeout` | closes a channel (one source, host and sourcetype) unused for this long; `frequency` at least |
@@ -326,8 +340,12 @@ collectord:
   A cluster peer's `splunk offline` sends no notice: it closes the connections about 3 s in, and
   Collectord sends again what they had unacknowledged ("ended with … events unacknowledged", a
   WARN), which may be indexed twice too.
-- With another default output, `outputs.splunk` without a url is no output. `SplunkOutput`
-  objects need it configured: they are HEC endpoints.
+- With another default output, `outputs.splunk` without a url is no output. A `SplunkOutput`
+  object that sets its own `url` and `token` still sends there over HEC, with the other
+  `outputs.splunk` settings; one that sets only a token has no url to take, and its workloads'
+  events go to the default output (Collectord warns once per object until it can be used, and
+  `collectord describe` and `collectord verify` name it). A namespace that sends over S2S
+  defines an `S2SOutput` (see "Outputs a namespace owns over S2S and OTLP").
 - `outputs.s2s.default` renders without a url too when a named S2S output is set, which takes
   what it leaves unset from it, and with `defaultOutput: s2s`, for a url and token kept in a
   mounted Secret (see "Using secrets") beside the TLS keys set here.
@@ -375,7 +393,7 @@ output): roll the values back with the release.
 | `server` | `url`, `urls` (`tcp://` or `tls://` each) |
 | `autoLBFrequency` | `loadBalanceFrequency` |
 | `autoLBVolume` | `loadBalanceVolume` |
-| `useACK` | always on |
+| `useACK` | `ackEnabled`, `true` by default here |
 | `readTimeout` | `ackTimeout` |
 | `connectionTimeout` | `connectTimeout` |
 | `writeTimeout` | `writeTimeout` |
@@ -390,7 +408,7 @@ output): roll the values back with the release.
 | `channelTTL`, `channelReapInterval` | `channelIdleTimeout`; idle channels are swept every 10 s (half `channelIdleTimeout` when that is shorter), no key; the channel limit is the indexer's, or `maxChannels` |
 | `indexerDiscovery`, `[indexer_discovery:<name>]` | `indexerDiscovery.managerUrl`, with a Splunk token (`indexerDiscovery.token`) or user on the manager instead of `pass4SymmKey`; `indexerDiscovery.site` |
 | `forwardedindex.<n>.whitelist` / `blacklist` | not needed: an input names its output and index |
-| `maxQueueSize`, persistent queues | not needed: an input keeps its place until the indexer acknowledges, and the output's memory budget bounds what is in flight |
+| `maxQueueSize`, persistent queues | not needed: an input keeps its place until the indexer acknowledges (with `ackEnabled: false`, until the write), and the output's memory budget bounds what is in flight |
 | a server's weight (other senders) | not supported: the urls take turns, a repeated url is one indexer |
 
 Splunk Cloud Platform (not tested against a Cloud stack): its universal forwarder credentials
@@ -410,7 +428,7 @@ acknowledged to its source once the receiver accepted its batch (a 2xx over HTTP
 again, or split down to the record the receiver refuses alone, which is dropped; what a receiver
 refused in a batch it stored (a partial success) is counted and not sent again.
 
-The OTLP output is in beta in 26.10.2.
+The OTLP output is in beta.
 
 ```yaml
 collectord:
@@ -462,7 +480,7 @@ What each backend needs, from its published documentation:
 | --- | --- | --- |
 | OpenTelemetry Collector, into Splunk with its Splunk HEC exporter | the Collector's `url` | `envelope: splunk`, `metricLabelPrefix: metric.label.`, `distributions: series`, `honorIndexType: true`: what the Monitoring OpenShift app reads |
 | Honeycomb | `url: https://api.honeycomb.io` (EU `https://api.eu1.honeycomb.io`), `headers: {x-honeycomb-team: ...}` | `envelope: none`, `attributes: otel` (`service.name` files the logs by service); metrics land in its managed `Metrics` dataset |
-| Datadog | `url: https://otlp.datadoghq.com` (the site's OTLP host), `headers: {dd-api-key: ...}` | `envelope: none`, `attributes: otel`, `temporality: delta` (cumulative is refused), `batchSize: 500KB` (metrics take 512 KiB compressed) |
+| Datadog | `url: https://otlp.datadoghq.com` (the site's OTLP host), `headers: {dd-api-key: ...}` | `envelope: none`, `attributes: otel`, `temporality: delta` (a cumulative counter or histogram is answered with success and dropped) |
 | New Relic | `url: https://otlp.nr-data.net` (EU `https://otlp.eu01.nr-data.net`), `headers: {api-key: ...}` (the license key) | `envelope: none`, `attributes: otel`, `temporality: delta` (recommended), `rawBatchSize: 800KB` (a request over 1 MB is answered 413 and split), `excludeFields` past 64 resource attributes |
 | Grafana Cloud | `url: https://otlp-gateway-<region>.grafana.net/otlp`, `headers: {authorization: Basic <base64 of instance id:token>}` | `envelope: none`, `attributes: otel`, `excludeFields` past 40 resource or 40 metric attributes |
 | Dynatrace | `url: https://<environment>.live.dynatrace.com/api/v2/otlp`, `token` (a platform token) | `envelope: none`, `attributes: otel`, `temporality: delta` (cumulative is not ingested); summaries are dropped unless `distributions: series` |
@@ -489,8 +507,10 @@ What each backend needs, from its published documentation:
   a named OTLP output is set, which takes what it leaves unset from it, and with
   `defaultOutput: otlp`, for a url and token kept in a mounted Secret (see "Using secrets").
 - With another default output, `outputs.splunk` without a url is no output, and a named
-  `outputs.splunk.<name>` beside it still is. `SplunkOutput` objects need `outputs.splunk`
-  configured: they are HEC endpoints.
+  `outputs.splunk.<name>` beside it still is. A `SplunkOutput` object that sets its own `url` and
+  `token` still sends there over HEC; one that sets only a token needs a url in `outputs.splunk`.
+  A namespace that sends over OTLP defines an `OTLPOutput` (see "Outputs a namespace owns over S2S
+  and OTLP").
 - `collectord verify` posts an empty request to each signal's endpoint (reachability and the
   token), then one record per index the inputs name for it (an index a template resolves is not
   probed); under `envelope: none` one record per signal, since the receiver takes no index. Under
@@ -504,6 +524,113 @@ What each backend needs, from its published documentation:
   output): roll the values back with the release.
 - Upgrading: a secondary HEC output named `otlp` (`outputs.splunk.otlp`) must be renamed first;
   the OTLP output takes that name, and Collectord refuses to start with both.
+
+### Outputs a namespace owns over S2S and OTLP: `S2SOutput` and `OTLPOutput`
+
+A `SplunkOutput` is an HEC endpoint. A namespace whose team sends over S2S or OTLP defines an
+`S2SOutput` or an `OTLPOutput` instead (`collectord.io/v1`), and names it from an annotation as
+`s2s::user/<namespace>/<name>` or `otlp::user/<namespace>/<name>`:
+
+```yaml
+apiVersion: collectord.io/v1
+kind: S2SOutput
+metadata:
+  name: team
+  namespace: team-a
+spec:
+  url: 'tls://idx1.team-a.example.com:9998'
+  urls: ['tls://idx2.team-a.example.com:9998']
+  tokenFromSecret:
+    secret: team-a-s2s
+    key: token
+  defaultIndex: team_a
+  defaultMetricsIndex: team_a_metrics
+---
+apiVersion: collectord.io/v1
+kind: OTLPOutput
+metadata:
+  name: team
+  namespace: team-b
+spec:
+  url: 'https://otlp.team-b.example.com:4318'
+  tokenFromSecret:
+    secret: team-b-otlp
+    key: token
+  defaultIndex: team_b
+```
+
+```bash
+oc -n team-a annotate secret team-a-s2s collectord.io/allow-user-output=s2s::user/team-a/team
+oc -n team-b annotate secret team-b-otlp collectord.io/allow-user-output=otlp::user/team-b/team
+oc annotate namespace team-a collectord.io/output=s2s::user/team-a/team
+```
+
+| Field | `S2SOutput` | `OTLPOutput` |
+| --- | --- | --- |
+| `url` | `tcp://host:port` or `tls://host:port` | the receiver's base url |
+| `urls` | more indexers, load balanced with `url` | - |
+| `protocol` | - | `http` or `grpc` |
+| `token` / `tokenFromSecret` | the forwarder token (`[splunktcptoken://...]`), if the input takes one | sent as `Authorization: Bearer`, if the receiver takes one |
+| `headersFromSecret` | - | every key of the Secret is a header, sent with its value |
+| `insecure` | do not verify the indexer's certificate | do not verify the receiver's certificate |
+| `defaultIndex`, `defaultMetricsIndex` | the index of a record that names none | the same |
+| `continuesFrom` | the user output of the same namespace it took over from, as the annotation named it (`splunk::user/team-a/old`) | the same |
+
+Everything else comes from `outputs.s2s.default` or `outputs.otlp.default`, as for a named output
+of that section, which may leave its own `url` empty: the objects work whatever the default output
+is. The chart renders that section only when it has a url, is the default output, or has a named
+output beside it; otherwise an object takes Collectord's built-in settings, which name no index, so
+give it a `defaultIndex` of its own. Three things never come from the section:
+
+- **The credential.** An object sends with its own token (or, for an `OTLPOutput`, its own
+  headers), or with none, never with the section's token, headers or client certificate. One that
+  names none sends none: an indexer or receiver that wants one refuses it, and Collectord logs the
+  refusal under the object's name. A `tokenFromSecret` or `headersFromSecret` naming a Secret (or a
+  key) that is missing or empty makes the object unusable, and its namespace's events go to the
+  default output with a warning that names it, rather than going out without the credential.
+  The Secret must also carry the annotation `collectord.io/allow-user-output`, set by its owner to
+  the object's output name, or the object is unusable the same way: whoever can edit the object
+  can send every key of that Secret to a server of their choosing, so give each object a Secret of
+  its own, and annotate it before a namespace names the object (the commands above). Collectord
+  reads the annotation when it builds an object's output, so removing it stops no output already
+  built: to revoke, also rotate the credential and restart the Collectord pods. Leave `token`
+  unset to use `tokenFromSecret`: an inline `token`, even an empty one, is used instead. Header
+  names in a `headersFromSecret` Secret are case-insensitive, and two keys for one header with
+  different values make the object unusable the same way.
+- **Other destinations.** An object that names its own `url` (or an `S2SOutput` its own `urls`)
+  sends there alone: an `S2SOutput` takes none of the section's `url`, `urls` and
+  `indexerDiscovery` settings, an `OTLPOutput` neither `logsUrl` nor `metricsUrl`. An object
+  naming neither sends where the section does, the indexers
+  its cluster manager names included, except that an `OTLPOutput` without one is unusable while a
+  section url carries a user or a query string, which can hold a credential.
+- **`continuesFrom`.** It is the object's own: moving a namespace from a `SplunkOutput` (or another
+  of its own objects) to an `S2SOutput` or `OTLPOutput` for the same Splunk, set `continuesFrom` on
+  the new object to the output the namespace's annotation named before (the object, without an
+  `[<index>]`), and a log Collectord holds no position for under the new object continues from where
+  the old one stood instead of being read again from its start; only what the old object had sent
+  and not yet seen acknowledged at the switch goes again. An `[<index>]` in the annotation has to
+  stay as it was: a workload whose annotation named the old object with `[<index>]` continues only
+  when its new annotation names the new object with the same `[<index>]`, and one that named it
+  without an index only when the new annotation has none; otherwise its logs are read again from
+  their start. It names an object of the object's own namespace only, whatever
+  `crossNamespaceUserOutputs` says, and the old object may be deleted once the annotation names the
+  new one (the positions are kept under its name). One that names anything else is ignored with a
+  warning, and the object reads the logs as a new output does: a live file from its start.
+
+The namespace rule is the same as for a `SplunkOutput`: an annotation names only an object of its
+own namespace unless `configuration.general.kubernetes.crossNamespaceUserOutputs` is `true`. An S2S
+forwarder token, unlike an HEC token, does not limit the indexes it writes: a namespace sending
+over its own `S2SOutput` reaches every index its annotations name on those indexers. The pods of a
+node naming one object share one connection to each of its indexers. `collectord describe` prints
+what each `S2SOutput` and `OTLPOutput` a pod's annotations name resolves to, or why it cannot be
+built, as it does for a `SplunkOutput`, and `collectord verify` names every object of the three
+kinds in the cluster that cannot be built. A named S2S or OTLP output of the configuration whose
+name starts with `user/` keeps that name: an object spelled the same is not used, and `collectord
+verify` says so.
+Both are in beta, as their outputs are.
+
+Helm installs the definitions (`crds/`) only on the first install. On a cluster installed with an
+earlier chart, apply them first: `helm show crds <chart> | oc apply -f -`.
 
 ### Sending metrics to a Splunk metrics index
 

@@ -8,14 +8,23 @@ metadata:
     {{- include "collectord.workloadLabels" . | nindent 4 }}
 data:
   001-general.conf: |
-{{ include "collectord.tidyConf" (include "collectord.conf.general" .) }}
+{{- if include "collectord.credentialsFile" (dict "root" . "template" "collectord.conf.general") }}
+    # The credentials the chart's values set are in the Secret {{ include "collectord.credentialsName" . }}
+{{ end }}
+{{ include "collectord.tidyConf" (include "collectord.splitConf" (dict "root" . "template" "collectord.conf.general") | fromJson).conf }}
 {{- if .Values.daemonset.create }}
   002-daemonset.conf: |
-{{ include "collectord.tidyConf" (include "collectord.conf.daemonset" .) }}
+{{- if include "collectord.credentialsFile" (dict "root" . "template" "collectord.conf.daemonset") }}
+    # The credentials the chart's values set are in the Secret {{ include "collectord.credentialsName" . }}
+{{ end }}
+{{ include "collectord.tidyConf" (include "collectord.splitConf" (dict "root" . "template" "collectord.conf.daemonset") | fromJson).conf }}
 {{- end }}
 {{- if .Values.deployment.create }}
   004-addon.conf: |
-{{ include "collectord.tidyConf" (include "collectord.conf.addon" .) }}
+{{- if include "collectord.credentialsFile" (dict "root" . "template" "collectord.conf.addon") }}
+    # The credentials the chart's values set are in the Secret {{ include "collectord.credentialsName" . }}
+{{ end }}
+{{ include "collectord.tidyConf" (include "collectord.splitConf" (dict "root" . "template" "collectord.conf.addon") | fromJson).conf }}
 {{- end }}
 {{- range $filename, $content := .Values.configMap.allAdditionalFiles }}
   {{ $filename }}: |
@@ -272,8 +281,9 @@ data:
     {{- end }}
     {{- if hasKey . "crossNamespaceUserOutputs" }}
 
-    # true lets an annotation name a SplunkOutput of another namespace (splunk::user/<namespace>/<name>),
-    # sending the annotated pod's data with that namespace's HEC token into its indexes
+    # true lets an annotation name a SplunkOutput, S2SOutput or OTLPOutput of another namespace
+    # (splunk::user/, s2s::user/, otlp::user/<namespace>/<name>), sending the annotated pod's data
+    # with that namespace's token into its indexes
     crossNamespaceUserOutputs = {{ .crossNamespaceUserOutputs }}
     {{- end }}
     
@@ -384,6 +394,12 @@ data:
     {{- end }}
     {{- if .maxTLSVersion }}
     maxTLSVersion = {{ .maxTLSVersion }}
+    {{- end }}
+    {{- if .tlsCipherSuites }}
+    tlsCipherSuites = {{ .tlsCipherSuites }}
+    {{- end }}
+    {{- if .tlsCurvePreferences }}
+    tlsCurvePreferences = {{ .tlsCurvePreferences }}
     {{- end }}
     caPath = {{ .caPath }}
     caName = {{ .caName }}
@@ -558,7 +574,7 @@ data:
     {{- if .dataStreamFailedEvents }}
     dataStreamFailedEvents = {{ .dataStreamFailedEvents }}
     {{- end }}
-    # ElasticSearch Scheme Host and Port, with an optional path every request goes under
+    # Elasticsearch Scheme Host and Port, with an optional path every request goes under
     # (https://gateway/elasticsearch, behind a reverse proxy)
     host = {{ .host }}
     {{- if .hosts }}
@@ -1235,13 +1251,12 @@ data:
     # by default every new event should start from not space symbol
     eventPattern = {{ .eventPattern }}
 
-    # By default ignoring verbose hyperkube logs (all INFO messages)
     {{ range $i, $val := .blacklist -}}
     blacklist.{{ add1 $i }} = {{ $val }}
-    {{- end }}
+    {{ end }}
     {{ range $i, $val := .whitelist -}}
     whitelist.{{ add1 $i }} = {{ $val }}
-    {{- end }}
+    {{ end }}
 
     # Lines matching a thruputExempt pattern pass every thruput cap and sampling; with one set,
     # a spent cap drops the other lines instead of pausing journald

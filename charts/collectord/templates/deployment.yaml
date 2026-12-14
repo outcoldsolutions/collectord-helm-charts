@@ -47,9 +47,8 @@ spec:
       terminationGracePeriodSeconds: {{ .Values.deployment.terminationGracePeriodSeconds }}
       {{- end }}
       serviceAccountName: {{ .Values.serviceAccount.name | default .Release.Name }}
-      {{- with .Values.deployment.nodeSelector }}
-      nodeSelector:
-        {{- toYaml . | nindent 8 }}
+      {{- with include "collectord.nodeSelector" (dict "root" $ "selector" .Values.deployment.nodeSelector "workload" "deployment") }}
+      {{- . | nindent 6 }}
       {{- end }}
       {{- with include "collectord.affinity" (dict "affinity" .Values.deployment.affinity "exclude" .Values.excludeNodes) }}
       {{- . | nindent 6 }}
@@ -96,6 +95,9 @@ spec:
         - name: {{ .Release.Name }}-config
           mountPath: /config/
           readOnly: true
+        {{- with include "collectord.credentialsMounts" (dict "root" . "files" (list "001-general.conf" "004-addon.conf") "what" "mount") }}
+        {{- . | nindent 8 }}
+        {{- end }}
         {{- range $value := .Values.secrets }}
         - name: {{ $value.name }}
           mountPath: {{ $value.mountPath | default (printf "/config/%s" $value.name) }}
@@ -136,6 +138,9 @@ spec:
           - key: {{ $filename }}
             path: {{ $filename }}
           {{- end }}
+      {{- with include "collectord.credentialsMounts" (dict "root" . "files" (list "001-general.conf" "004-addon.conf") "what" "volume") }}
+      {{- . | nindent 6 }}
+      {{- end }}
       {{- range $value := .Values.secrets }}
       - name: {{ $value.name }}
         secret:

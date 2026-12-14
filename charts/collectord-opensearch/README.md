@@ -32,12 +32,33 @@ proxy, which none of this chart's inputs use, and a `get` on it is enough to exe
 the node. If you add a kubelet scrape through the proxy path in your values, add `nodes/proxy`
 under `collectord.clusterRole.rules`; the direct scrape is recommended.
 
-It grants nothing at all on `secrets`: the only feature that reads one is a `SplunkOutput`
-resource reading its HEC token from a Secret, and this chart configures no Splunk output. Set
-`collectord.clusterRole.userOutputSecrets: true` if you add one and want that. If you add an
+The ClusterRole also reads `S2SOutput` and `OTLPOutput` objects wherever `collectord.clusterRole.baseRules`
+reads `SplunkOutput` ones (`get`, `list` and `watch` on `splunkoutputs`) and no rule names those kinds,
+so an upgrade that keeps an earlier chart's values (`helm upgrade --reuse-values`) still reads them.
+To keep a kind out, name it in a rule of its own that `resourceNames` narrows.
+
+It grants nothing at all on `secrets`: the only feature that reads one is a namespace's own output
+(a `SplunkOutput`, `S2SOutput` or `OTLPOutput` resource) reading its credential from a Secret, and
+this chart configures none. Set `collectord.clusterRole.userOutputSecrets: true` if you add an
+`OTLPOutput` (the one of the three this chart's outputs serve) and want that. If you add an
 `[input.kubernetes_watch::...]` section with `kind = Secret`, add `get`, `list` and `watch` on
 `secrets` under `collectord.clusterRole.rules`; cluster-wide those verbs return the contents of
 every Secret in the cluster, so prefer a namespace-scoped watch and Role where you can.
+
+An `OTLPOutput` (`collectord.io/v1`, in beta) gives a namespace an OTLP output of its own, named
+from an `opensearch.collectord.io/output` annotation (this chart's `annotationsSubdomain`) as
+`otlp::user/<namespace>/<name>`. It sends with its own token, from the resource or a Secret, and
+headers from a Secret, or with none, never with `[output.otlp]`'s token, headers or client
+certificate. Its other settings come from `[output.otlp]` as for a named output of that section,
+except `continuesFrom`, the thread count and, when it sets a url, `logsUrl` and `metricsUrl`; a
+section url that carries a user or a query string it has to replace with its own. A Secret it reads must carry the
+annotation `collectord.io/allow-user-output`, set by the Secret's owner to the object's output name
+(`otlp::user/<namespace>/<name>`); header names in it are case-insensitive, and two keys for one
+header with different values make the object unusable, its events going to the default output.
+Helm installs the definitions (`crds/`) only on the first install. On a
+cluster installed with an earlier chart, apply them with `helm show crds <chart> | kubectl apply -f -`:
+until then no annotation can use an `OTLPOutput`, and `collectord verify` says the definition is
+missing.
 
 The DaemonSet runs under the built-in `system-node-critical` PriorityClass and the addon Deployment
 under `system-cluster-critical`: the kubelet never evicts pods of these classes, and while a node is
@@ -128,7 +149,8 @@ after the release, or `scc.name` when you set one:
 oc delete scc collectorforkubernetes-opensearch
 ```
 
-The custom resource definitions (`configurations.collectord.io` and `splunkoutputs.collectord.io`)
+The custom resource definitions (`configurations.collectord.io`, `splunkoutputs.collectord.io`,
+`s2soutputs.collectord.io` and `otlpoutputs.collectord.io`)
 stay too, as Helm never deletes a chart's CRDs. Delete them only when no other Collectord release
 is left in the cluster: deleting a definition deletes every object of that kind.
 
@@ -139,6 +161,8 @@ This helm chart allows you to customize and override those configurations.
 Using `my_values.yaml` as a template, you can customize the configuration to suit your needs. Please refer to the [./values.yaml](./values.yaml) for default configuration and possible values.
 
 ### Using secrets
+
+The chart keeps the credentials your values set (the license, the output's password, basic authentication, every header but `Accept` and `Content-Type`, and any URL with a user or a query string in it) in a Secret of its own, `<release>-credentials` (`<legacyWorkloadName>-credentials` when that is set), which both workloads mount under `/config/`, so the ConfigMap, which a namespace's `view` role can read, does not carry them. They are still in the release's values (`helm get values`); to keep them out of those too, store them in a Secret you create. The pods' `checksum/config` annotation, which `view` reads too, is a digest of them, so a short password among them can be guessed against it offline: prefer tokens and long passwords, or keep such a password in a Secret you create. Files you add through `collectord.configMap.allAdditionalFiles`, `daemonsetAdditionalFiles` or `deploymentAdditionalFiles` go into the ConfigMap as you write them, credentials included: keep a credential in a Secret you create instead. While your values set a credential, a Secret in `collectord.secrets`, or a volume in `collectord.volumeMounts` or `collectord.projectedVolumes`, named `<release>-credentials` fails the render, and so does a Secret named `<legacyWorkloadName>-credentials` when that is set: name yours differently.
 
 If you want to store some configurations in a secret, first you need to create a secret with the `ini` format, that Collectord can read from. For example, if we want to store license, and token in secret file,
 first we will create a secret file with the `ini` format and `.conf` extension with name `101-general.conf`.
@@ -191,6 +215,9 @@ helm install collectorforkubernetes-opensearch \
 
 > NOTE: Collectord reads all files with `.conf` extension from the `/config` directory and subdirectories. It will sort them by name in ascending order before reading them.
 > In a case of file names `001-general.conf` and `101-general.conf`, all values in `101-general.conf` will override values in `001-general.conf`.
+>
+> Helm does not restart the pods for a change to a Secret you create: after changing a token or password in it, run
+> `kubectl rollout restart daemonset/<release> deployment/<release>-addon -n <namespace>`.
 
 ### Collecting Collectord's own metrics
 

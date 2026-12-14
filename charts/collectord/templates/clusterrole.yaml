@@ -6,9 +6,21 @@ metadata:
   labels:
     {{- include "collectord.labels" . | nindent 4 }}
 rules:
-{{- toYaml .Values.clusterRole.baseRules | nindent 2 }}
+{{- with .Values.clusterRole.baseRules }}
+{{- toYaml . | nindent 2 }}
+{{- end }}
+{{- with include "collectord.userOutputKindsMissing" (concat (.Values.clusterRole.baseRules | default list) (.Values.clusterRole.rules | default list)) | trim }}
+  - apiGroups:
+    - collectord.io
+    resources:
+    {{- . | nindent 4 }}
+    verbs:
+    - get
+    - list
+    - watch
+{{- end }}
 {{- if .Values.clusterRole.userOutputSecrets }}
-  # A SplunkOutput with spec.tokenFromSecret reads the one Secret it names.
+  # Collectord reads only the Secrets a SplunkOutput, S2SOutput or OTLPOutput names.
   - apiGroups:
     - ""
     resources:

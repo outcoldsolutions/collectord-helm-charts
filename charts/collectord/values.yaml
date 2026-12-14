@@ -21,7 +21,7 @@ image:
   # docker.io/outcoldsolutions/collectorforopenshift
   # Red Hat certified image for OpenShift: registry.connect.redhat.com/outcoldsolutions/collectorforopenshift
   repository: registry.outcold.solutions/outcoldsolutions/collectorforkubernetes
-  tag: "26.10.2"
+  tag: "26.10.3"
   # sha256:<64 hex digits> pins the image: the tag then only labels it. The FIPS image (tag -fips)
   # and the Red Hat certified image have digests of their own; pin the one you pull.
   digest: ""
@@ -112,6 +112,8 @@ clusterRole:
     resources:
     - configurations
     - splunkoutputs
+    - s2soutputs
+    - otlpoutputs
     verbs:
     - get
     - list
@@ -131,7 +133,7 @@ clusterRole:
     - get
     apiGroups: []
     resources: []
-  # `get` on Secrets in every namespace, for a SplunkOutput with spec.tokenFromSecret.
+  # `get` on Secrets in every namespace, for a SplunkOutput, S2SOutput or OTLPOutput naming one.
   userOutputSecrets: true
   # Appended to baseRules, e.g. for an [input.kubernetes_watch::...] of ConfigMaps or Secrets:
   # - apiGroups: [""]

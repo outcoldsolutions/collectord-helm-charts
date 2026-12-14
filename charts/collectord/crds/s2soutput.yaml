@@ -1,0 +1,53 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: s2soutputs.collectord.io
+spec:
+  group: collectord.io
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                url:
+                  type: string
+                  description: "An indexer's splunktcp input, tcp://host:port or tls://host:port"
+                urls:
+                  type: array
+                  description: "More indexers, load balanced with url"
+                  items:
+                    type: string
+                token:
+                  type: string
+                  description: "Plain forwarder token; with neither this nor tokenFromSecret no token is sent"
+                tokenFromSecret:
+                  type: object
+                  description: "Reference to a Kubernetes Secret holding the forwarder token. Use a dedicated Secret annotated collectord.io/allow-user-output=s2s::user/<namespace>/<name>. Anyone who can edit this output can use all keys."
+                  properties:
+                    secret:
+                      type: string
+                    key:
+                      type: string
+                insecure:
+                  type: boolean
+                defaultIndex:
+                  type: string
+                  description: "Index of an event whose input names none"
+                defaultMetricsIndex:
+                  type: string
+                  description: "Index of the metrics-index records sent through this output"
+                continuesFrom:
+                  type: string
+                  description: "The user output of this namespace it took over from (splunk::user/<namespace>/<name>), whose log positions it continues"
+  scope: Namespaced
+  names:
+    listKind: S2SOutputList
+    plural: s2soutputs
+    singular: s2soutput
+    kind: S2SOutput

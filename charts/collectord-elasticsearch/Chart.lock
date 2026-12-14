@@ -1,6 +1,6 @@
 dependencies:
 - name: collectord
   repository: oci://registry-1.docker.io/outcoldsolutions
-  version: 2610.2.0
-digest: sha256:1a4fd078af6787c7a727b6ab832c749c916b7485eb71ee135e8757be1b995ebd
+  version: 2610.3.0
+digest: sha256:336c2a402f9f8f7f76bd5c6a3b0a4fdb3afafd4fe25efc94ed3dff961f245c02
 generated: "2026-09-04T12:37:27.501247-04:00"

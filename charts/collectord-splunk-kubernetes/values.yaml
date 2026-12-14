@@ -137,6 +137,8 @@ collectord:
           insecure: false
           minTLSVersion: ""
           maxTLSVersion: ""
+          tlsCipherSuites: ""
+          tlsCurvePreferences: ""
           caPath: ""
           caName: ""
           clientCertPath: ""
@@ -189,6 +191,7 @@ collectord:
           threads: 2
           threadsAlgorithm: "weighted"
           queueSize: 1024
+          ackEnabled: true
           ackTimeout: 5m
           connectTimeout: 20s
           writeTimeout: 5m
